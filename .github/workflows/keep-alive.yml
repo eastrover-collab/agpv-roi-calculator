@@ -1,29 +1,26 @@
 # Streamlit Cloud sleep 방지 — Playwright 기반 실제 브라우저 세션
 #
 # 배경:
-#   기존 curl ping (단순 HTTP GET) 으로는 Streamlit Cloud 의 'active' 카운터를
-#   리셋하지 못함 — 즉시 로그인 redirect(303) 으로 끝나 트래픽으로 안 침.
-#   2026-05 시점 sleep 정책이 강화돼 실제 사용자 세션 (WebSocket 연결) 만
-#   active 로 인정함.
+#   curl ping 으로는 Streamlit Cloud 의 'active' 카운터를 리셋하지 못한다.
+#   실제 사용자 세션(WebSocket 연결)만 active 로 인정된다.
 #
 # 동작:
-#   매 8시간마다 헤드리스 Chromium 으로 앱 URL 을 열고, 잠들어 있으면 'wake up'
-#   버튼을 누르고, 45초 동안 페이지를 유지해 WebSocket 으로 active 신호 전달.
+#   매 6시간마다 헤드리스 Chromium 으로 앱 URL 을 열고, Zzzz 화면이 뜨면
+#   wake 버튼을 누르고, 앱이 실제로 기동했는지 확인한 뒤 45초 세션을 유지한다.
 #
-# 비용:
-#   1회 실행 ≈ 2분, 일 3회 → 월 ~180분 사용 (GH Actions 무료 한도 2000분의 9%).
+# 실패 시 job 이 빨갛게 뜬다 — 조용한 실패 금지.
 
 name: keep-streamlit-awake
 
 on:
   schedule:
-    - cron: '0 0,8,16 * * *'    # UTC 매 8시간 (한국 09/17/01시)
-  workflow_dispatch:              # 수동 실행 허용
+    - cron: '0 0,6,12,18 * * *'   # UTC 6시간 간격 (한국 09/15/21/03시)
+  workflow_dispatch:
 
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
 
     steps:
       - name: Setup Python
@@ -45,7 +42,17 @@ jobs:
           from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
           url = os.environ["APP_URL"].rstrip("/")
-          print(f"Waking {url} with headless Chromium")
+          # 실행 중인 앱은 wrapper 가 아니라 /~/+/ 경로에서 서비스된다.
+          health = url + "/~/+/_stcore/health"
+          print(f"Waking {url}")
+
+          def app_is_up(page) -> bool:
+              """앱 컨테이너가 실제로 떠 있는지 — wrapper SPA 가 아니라 앱 자체에 물어본다."""
+              try:
+                  r = page.request.get(health, timeout=15_000)
+                  return r.ok and r.text().strip().lower() == "ok"
+              except Exception:
+                  return False
 
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
@@ -60,38 +67,71 @@ jobs:
               try:
                   page.goto(url + "/", wait_until="domcontentloaded", timeout=60_000)
               except PWTimeout:
-                  print("[WARN] initial goto timed out — will still try to wake")
+                  print("[WARN] initial goto timed out — 계속 진행")
 
-              # If sleeping, Streamlit shows a wake-up dialog. Click it if found.
-              for label in [
-                  "Yes, get this app back up!",
-                  "get this app back up",
-                  "Wake app",
-              ]:
-                  try:
-                      btn = page.get_by_role("button", name=label, exact=False)
-                      if btn.count() > 0:
-                          print(f"[OK] sleeping detected — clicking '{label}'")
-                          btn.first.click(timeout=10_000)
-                          break
-                  except Exception as e:
-                      print(f"[debug] no '{label}' button: {e}")
+              # wrapper 는 React SPA 라 domcontentloaded 시점에 #root 가 비어 있다.
+              # 버튼을 즉시 찾으면 항상 0건이므로, 렌더될 때까지 폴링한다.
+              # 셀렉터는 문구가 아니라 data-testid 로 잡는다 (문구는 바뀔 수 있음).
+              wake_btn = page.locator(
+                  '[data-testid="wakeup-button-viewer"], [data-testid="wakeup-button-owner"]'
+              )
+              clicked = False
+              deadline = time.time() + 60
+              while time.time() < deadline:
+                  if app_is_up(page):
+                      print("[OK] 앱이 이미 기동 중")
+                      break
+                  if wake_btn.count() > 0:
+                      print("[OK] Zzzz 화면 감지 — wake 버튼 클릭")
+                      wake_btn.first.click(timeout=10_000)
+                      clicked = True
+                      break
+                  page.wait_for_timeout(2_000)
+              else:
+                  print("[WARN] 60초 안에 앱도 wake 버튼도 확인되지 않음")
 
-              # Wait for Streamlit's main app to load (StApp container appears)
+              # 기동 대기 — 콜드 스타트는 1~2분 걸릴 수 있다.
+              up = False
+              deadline = time.time() + 180
+              while time.time() < deadline:
+                  if app_is_up(page):
+                      up = True
+                      break
+                  page.wait_for_timeout(5_000)
+
+              if not up:
+                  print(f"[FAIL] 앱이 기동하지 않음 (clicked={clicked})")
+                  print(f"       final URL: {page.url}")
+                  print(f"       final title: {page.title()}")
+                  page.screenshot(path="wake-failure.png", full_page=True)
+                  browser.close()
+                  sys.exit(1)
+
+              print("[OK] 앱 기동 확인 (_stcore/health = ok)")
+
+              # WebSocket 이 active 트래픽으로 잡히도록 세션 유지.
+              # 앱은 iframe(title="streamlitApp") 안에서 돈다 — 최상위 프레임이 아니다.
               try:
-                  page.wait_for_selector('[data-testid="stApp"]', timeout=120_000)
-                  print("[OK] StApp container loaded")
+                  page.frame_locator('iframe[title="streamlitApp"]').locator(
+                      '[data-testid="stApp"]'
+                  ).wait_for(timeout=60_000)
+                  print("[OK] stApp 컨테이너 렌더 확인")
               except PWTimeout:
-                  print("[WARN] StApp not detected within 120s — proceeding anyway")
+                  print("[WARN] stApp 미검출 — health 는 ok 이므로 계속 진행")
 
-              # Stay on page so WebSocket counts as active traffic
-              print("[OK] holding session for 45s...")
+              print("[OK] 45초 세션 유지...")
               time.sleep(45)
 
-              print(f"final URL: {page.url}")
               print(f"final title: {page.title()}")
-
               browser.close()
 
           print("done.")
           PYEOF
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wake-failure
+          path: wake-failure.png
+          if-no-files-found: ignore
