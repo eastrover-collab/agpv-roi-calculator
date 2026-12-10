@@ -20,7 +20,7 @@ on:
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
 
     steps:
       - name: Setup Python
@@ -90,13 +90,25 @@ jobs:
               else:
                   print("[WARN] 60초 안에 앱도 wake 버튼도 확인되지 않음")
 
-              # 기동 대기 — 콜드 스타트는 1~2분 걸릴 수 있다.
+              # 기동 대기 — 콜드 스타트는 보통 1~2분이지만 3분을 넘긴 적이 있다
+              # (2026-12-09 실패). 6분까지 기다리고, 90초가 지나도 Zzzz 버튼이
+              # 남아 있으면 클릭이 먹지 않은 것으로 보고 한 번 더 누른다.
               up = False
-              deadline = time.time() + 180
+              start = time.time()
+              deadline = start + 360
+              reclicked = False
               while time.time() < deadline:
                   if app_is_up(page):
                       up = True
                       break
+                  if (not reclicked and time.time() - start > 90
+                          and wake_btn.count() > 0):
+                      print("[WARN] 90초 뒤에도 wake 버튼이 남아 있음 — 다시 클릭")
+                      try:
+                          wake_btn.first.click(timeout=10_000)
+                      except PWTimeout:
+                          pass
+                      reclicked = True
                   page.wait_for_timeout(5_000)
 
               if not up:
